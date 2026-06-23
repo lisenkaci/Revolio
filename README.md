@@ -1,5 +1,9 @@
 # Revolio
 
+[![CI](https://github.com/lisenkaci/Revolio/actions/workflows/ci.yml/badge.svg)](https://github.com/lisenkaci/Revolio/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%E2%89%A520-brightgreen.svg)](package.json)
+
 > Open-source embodied-AI agent runtime for any Pi-class robot, driven by **Gemini Robotics-ER 1.6**.
 > **Describe your robot in YAML. Run one Node process. Watch it act.**
 
