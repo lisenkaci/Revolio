@@ -1,0 +1,253 @@
+# =============================================================================
+# Revolio robot manifest - Adeept RaspTank Metal
+# =============================================================================
+# This is the reference robot. Every other robot under robots/<name>/ should
+# follow the same shape; the schema is defined in src/manifest/schema.ts and
+# fully documented in docs/MANIFEST.md.
+#
+# Substrate assumed by this manifest:
+#   - Pi-class SBC running the Adeept_RaspTank_Metal Server (WebServer.py)
+#   - WebSocket on port 8888 with admin:123456 authentication
+#   - HTTP MJPEG video feed on port 5000 at /video_feed
+#
+# Env vars referenced (with defaults via ${VAR:-default}):
+#   ROBOT_HOST           - required, the Pi's IP or hostname
+#   ROBOT_WS_PORT        - optional, defaults to 8888
+#   ROBOT_HTTP_PORT      - optional, defaults to 5000
+#   DEFAULT_DRIVE_SPEED  - optional, defaults to 30 (0..100)
+# =============================================================================
+
+identity:
+  name: adeept-rasptank-metal
+  display_name: "Adeept RaspTank Metal"
+  description: >-
+    Tracked tank with 3-DOF arm (shoulder/wrist/claw), 2-DOF camera head
+    (pan/tilt), forward-facing monocular camera. Servos auto-stop at
+    mechanical limits; tracks are unbounded.
+
+# -----------------------------------------------------------------------------
+# Wire transport
+# -----------------------------------------------------------------------------
+transport:
+  type: websocket
+  url: "ws://${ROBOT_HOST}:${ROBOT_WS_PORT:-8888}"
+  reply_format: json_with_title
+  handshake:
+    - send: "admin:123456"
+      wait_for_regex: "^congratulation"
+      timeout_ms: 3000
+  init:
+    - "wsB ${DEFAULT_DRIVE_SPEED:-30}"
+
+# -----------------------------------------------------------------------------
+# Framework tunables. Env vars override these; see config.ts for the names.
+# -----------------------------------------------------------------------------
+defaults:
+  tick_ms: 500
+  watchdog_ms: 3000
+  watchdog_poll_ms: 100
+  planner_interval_ms: 15000
+  axis_reverse_pause_ms: 0
+  default_drive_speed: 30
+  stagger_budget_ms: 2500
+  max_inflight: 3
+  frame_max_edge: 512
+  jpeg_quality: 80
+  telemetry_every_n_ticks: 20
+  planner_thinking_budget: 2048
+
+# -----------------------------------------------------------------------------
+# Sensors (data flowing FROM the robot TO the agent)
+# -----------------------------------------------------------------------------
+sensors:
+  - id: front_camera
+    kind: image_stream
+    binding: reflex_vision
+    transport:
+      type: mjpeg_http
+      url: "http://${ROBOT_HOST}:${ROBOT_HTTP_PORT:-5000}/video_feed"
+    options:
+      max_edge_px: 512
+      jpeg_quality: 80
+
+  - id: telemetry
+    kind: telemetry_json
+    binding: stm_event
+    request:
+      send: "get_info"
+      response_title: "get_info"
+      every_n_ticks: 20
+      stm_format: "sys: cpu {0}, {1}%, ram {2}, bat {3}"
+
+# -----------------------------------------------------------------------------
+# Effectors (actions flowing FROM the agent TO the robot)
+#
+# Naming convention: every effector has an `idle` state plus directional
+# states. The framework generates one `set_<id>(state, next_intent?)` LLM
+# tool per effector. Wire commands per state are listed under `commands`;
+# values can be a single string or an array (sent in order, used here for
+# the `drive` axis which needs both DS+TS to fully halt).
+#
+# Position dead-reckoning: each servo has a `position` block with the
+# Pi's hard limits + the framework's per-axis rate (deg/sec). The
+# direction map lists +1/-1 per non-idle state to determine which way
+# the angle moves, used to project current angle and compute at-limit
+# blocks for the SERVO LIMITS hint in the reflex prompt.
+# -----------------------------------------------------------------------------
+effectors:
+  # ------- DRIVE BASE (tank tracks) ---------------------------------------
+  - id: drive
+    kind: continuous_state
+    states: [idle, forward, backward, turn_left, turn_right]
+    semantics:
+      idle: "tracks stopped"
+      forward: "both tracks +speed (translate forward)"
+      backward: "both tracks -speed (translate backward)"
+      turn_left: "pivot left in place"
+      turn_right: "pivot right in place"
+    commands:
+      # WebServer.py tracks 'direction_command' and 'turn_command' separately.
+      # Sending one stop alone leaves the other channel running, so a full
+      # halt requires both (DS = direction stop, TS = turn stop).
+      idle: ["DS", "TS"]
+      forward: "forward"
+      backward: "backward"
+      turn_left: "left"
+      turn_right: "right"
+    notes: "No encoders or IMU. No rotation limit; client must time motions."
+
+  # ------- ARM (shoulder servo) -------------------------------------------
+  # singleServo(0, -1, 2) on armUp -> angle DECREASES toward minPos[0]=0.
+  # singleServo(0, +1, 2) on armDown -> angle INCREASES toward maxPos[0]=180.
+  # scSpeed=2, scDelay=0.09 -> rate ≈ 22.2 deg/sec.
+  - id: arm
+    kind: continuous_state
+    states: [idle, up, down]
+    semantics:
+      up: "raise arm; angle decreases toward 0° (fully raised)"
+      down: "lower arm; angle increases toward 180° (fully lowered)"
+    commands:
+      idle: "armStop"
+      up: "armUp"
+      down: "armDown"
+    position:
+      tracked: true
+      init_angle: 90
+      min_angle: 0
+      max_angle: 180
+      rate_deg_per_sec: 22.222   # 2 / 0.09
+      direction:
+        up: -1
+        down: 1
+
+  # ------- WRIST ----------------------------------------------------------
+  # singleServo(1, +1, 2) on handUp -> INCREASES.
+  # singleServo(1, -1, 2) on handDown -> DECREASES.
+  - id: wrist
+    kind: continuous_state
+    states: [idle, up, down]
+    semantics:
+      up: "tilt wrist up; angle increases toward 180°"
+      down: "tilt wrist down; angle decreases toward 0°"
+    commands:
+      idle: "handStop"
+      up: "handUp"
+      down: "handDown"
+    position:
+      tracked: true
+      init_angle: 90
+      min_angle: 0
+      max_angle: 180
+      rate_deg_per_sec: 22.222
+      direction:
+        up: 1
+        down: -1
+
+  # ------- CAMERA PAN -----------------------------------------------------
+  # singleServo(2, +1, 2) on lookleft -> INCREASES (toward image-left in frame).
+  # singleServo(2, -1, 2) on lookright -> DECREASES.
+  - id: pan
+    kind: continuous_state
+    states: [idle, left, right]
+    semantics:
+      left: "rotate camera head toward image-left"
+      right: "rotate camera head toward image-right"
+    commands:
+      idle: "LRstop"
+      left: "lookleft"
+      right: "lookright"
+    position:
+      tracked: true
+      init_angle: 90
+      min_angle: 0
+      max_angle: 180
+      rate_deg_per_sec: 22.222
+      direction:
+        left: 1
+        right: -1
+
+  # ------- CAMERA TILT ----------------------------------------------------
+  # singleServo(4, -1, 1) on 'up' -> DECREASES toward minPos[4]=75.
+  # singleServo(4, +1, 1) on 'down' -> INCREASES toward maxPos[4]=100.
+  # scSpeed=1 (slow), scDelay=0.09 -> rate ≈ 11.1 deg/sec. Range only 25°.
+  - id: tilt
+    kind: continuous_state
+    states: [idle, up, down]
+    semantics:
+      up: "tilt camera up; angle decreases toward 75°"
+      down: "tilt camera down; angle increases toward 100°"
+    commands:
+      idle: "UDstop"
+      up: "up"
+      down: "down"
+    position:
+      tracked: true
+      init_angle: 90
+      min_angle: 75
+      max_angle: 100
+      rate_deg_per_sec: 11.111   # 1 / 0.09
+      direction:
+        up: -1
+        down: 1
+
+  # ------- CLAW (gripper) -------------------------------------------------
+  # singleServo(3, -1, 2) on grab -> DECREASES toward minPos[3]=85 (closed).
+  # singleServo(3, +1, 2) on loose -> INCREASES toward maxPos[3]=180 (open).
+  - id: claw
+    kind: continuous_state
+    states: [idle, grab, loose]
+    semantics:
+      grab: "close claw; angle decreases toward 85° (fully closed)"
+      loose: "open claw; angle increases toward 180° (fully open)"
+    commands:
+      idle: "GLstop"
+      grab: "grab"
+      loose: "loose"
+    position:
+      tracked: true
+      init_angle: 90
+      min_angle: 85
+      max_angle: 180
+      rate_deg_per_sec: 22.222
+      direction:
+        grab: -1
+        loose: 1
+
+# -----------------------------------------------------------------------------
+# Built-in tools (always-on tools the framework provides)
+# -----------------------------------------------------------------------------
+builtin_tools:
+  pursue_target:
+    enabled: true
+    drive_effector: drive
+
+  home_servos:
+    enabled: true
+    # IMPORTANT: WebServer.py's `home` handler crashes the WebSocket session
+    # (close code 1011) because it calls moveServoInit(0) where the function
+    # expects a list. We replicate the home effect client-side via per-axis
+    # wiggles instead. See docs/ADD_A_ROBOT.md for the workaround pattern.
+    via: client_side_recenter
+
+  stop_all:
+    enabled: true

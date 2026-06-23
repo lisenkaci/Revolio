@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Environment / secrets
+.env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS / editor cruft
+.DS_Store
+.idea/
+.vscode/
+
+# Python caches (vendor robot server code)
+__pycache__/
+*.py[cod]
+
+# Bundled manufacturer kit (Adeept tutorials, datasheets, APK, stock server
+# code). Third-party copyrighted material — keep it local, don't redistribute.
+ADR034-V2_RaspTank-Metal-20260127/
